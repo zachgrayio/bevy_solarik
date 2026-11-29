@@ -391,6 +391,30 @@ pub(super) fn denoise(
 
     let camera_position = inputs.camera.world_from_view.translation();
     let restart = inputs.reset || !effects_state.active.load(Ordering::Relaxed);
+    {
+        // TEMP DIAGNOSTIC (not for commit): reset and frame-index continuity.
+        use core::sync::atomic::AtomicU32;
+        static DISPATCHES: AtomicU32 = AtomicU32::new(0);
+        static RESETS: AtomicU32 = AtomicU32::new(0);
+        static GAPS: AtomicU32 = AtomicU32::new(0);
+        static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+        let last = LAST.swap(inputs.frame_index, Ordering::Relaxed);
+        if last != u32::MAX && inputs.frame_index != last.wrapping_add(1) {
+            GAPS.fetch_add(1, Ordering::Relaxed);
+        }
+        if restart {
+            RESETS.fetch_add(1, Ordering::Relaxed);
+        }
+        let n = DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 240 == 0 {
+            tracing::info!(
+                dispatches = n,
+                resets = RESETS.swap(0, Ordering::Relaxed),
+                frame_index_gaps = GAPS.swap(0, Ordering::Relaxed),
+                "RR_DIAG last 240 dispatches"
+            );
+        }
+    }
     let camera_position_delta = match state.previous_camera {
         Some(previous) if !restart => previous - camera_position,
         _ => Vec3::ZERO,
