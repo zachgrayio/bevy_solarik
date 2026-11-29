@@ -379,6 +379,8 @@ impl Plugin for FrameGenerationPlugin {
         app.init_resource::<FrameGenerationRuntimeCapabilities>()
             .init_resource::<FrameGenerationRuntimeSettings>()
             .add_plugins(ExtractResourcePlugin::<FrameGenerationRuntimeSettings>::default());
+        #[cfg(feature = "dlss_frame_generation")]
+        app.add_systems(bevy_app::First, run_reflex_sleep);
     }
 
     fn finish(&self, app: &mut App) {
@@ -480,6 +482,11 @@ fn install_fsr_presentation(render_device: &RenderDevice, dlss_g_supported: bool
             false
         }
     }
+}
+
+#[cfg(feature = "dlss_frame_generation")]
+fn run_reflex_sleep(frame_count: Res<bevy_diagnostic::FrameCount>) {
+    solarik_streamline_wgpu::reflex_sleep(frame_count.0);
 }
 
 #[derive(Default)]
