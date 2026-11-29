@@ -7,7 +7,7 @@ description = "Dynamically loaded NVIDIA Streamline 2.14.x (DLSS-G Frame Generat
 
 [dependencies]
 ash = "0.38"
-libloading = "0.8"
+libloading = "0.9"
 thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "vulkan"] }
