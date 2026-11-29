@@ -58,12 +58,12 @@ const MAX_GI_SAMPLE_AGE = 16.0;
 const SKY_SAMPLE_DISTANCE = 10000.0;
 
 @compute @workgroup_size(8, 8, 1)
-fn initial_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
+fn initial_sample(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
 
     let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);
     var rng = pixel_index + constants.frame_index;
-    forest_set_seed(vec2u(pixel_index,constants.frame_index^0x7a78b931u));
+    forest_set_seed(vec2u(pixel_index, constants.frame_index ^ 0x7a78b931u));
 
     let depth = textureLoad(depth_buffer, global_id.xy, 0);
     if depth == 0.0 || textureLoad(gbuffer, global_id.xy, 0).a == 0u {
@@ -76,7 +76,26 @@ fn initial_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    let initial_reservoir = generate_initial_reservoir(surface.world_position, surface.world_normal, &rng);
+    gi_reservoirs_b[pixel_index] = generate_initial_reservoir(surface.world_position, surface.world_normal, &rng);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn temporal_resample(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
+
+    let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);
+    var rng = (pixel_index + constants.frame_index) ^ 0x517cc1b7u;
+
+    let depth = textureLoad(depth_buffer, global_id.xy, 0);
+    if depth == 0.0 || textureLoad(gbuffer, global_id.xy, 0).a == 0u {
+        return;
+    }
+    let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
+    if surface.material.metallic > 0.9999 && surface.material.roughness <= DIFFUSE_GI_REUSE_ROUGHNESS_THRESHOLD {
+        return;
+    }
+
+    let initial_reservoir = gi_reservoirs_b[pixel_index];
     let temporal = load_temporal_reservoir(global_id.xy, depth, surface.world_position, surface.world_normal);
     let merge_result = merge_reservoirs(initial_reservoir, surface.world_position, surface.world_normal, surface.material.base_color / PI,
         temporal.reservoir, temporal.world_position, temporal.world_normal, temporal.diffuse_brdf, &rng);
