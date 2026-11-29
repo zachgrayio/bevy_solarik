@@ -10,7 +10,6 @@ import bevy_pbr::render::utils::sample_disk;
 import bevy_render::maths::PI;
 import bevy_render::view::View;
 import bevy_solarik::scene::brdf::evaluate_diffuse_brdf;
-import bevy_solarik::realtime::surface_path::shade_surface_scattering;
 import bevy_solarik::realtime::sky_sampling::sample_sky_mixture;
 import bevy_solarik::realtime::gbuffer_utils::gpixel_resolve;
 import bevy_solarik::realtime::gbuffer_utils::pixel_dissimilar;
@@ -185,10 +184,19 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
 
     // Particulate radiance depends on emission angle. It cannot be recovered
     // by multiplying cached hemisphere irradiance by a Lambert coefficient.
+    // On DX12, inlining the full 4-bounce + 32-glass `shade_surface_scattering`
+    // pathtracer into `initial_and_temporal` causes massive DXC register spilling
+    // (~19ms vs 10ms on Vulkan). Keep `restir_gi` single-bounce + world-cache.
     if sample_point.material.lommel {
-        reservoir.radiance = shade_surface_scattering(sample_point,
-            normalize(world_position-sample_point.world_position), rng);
-        reservoir.unbiased_contribution_weight = direction_sample.inverse_pdf;
+        let direct_lighting = sample_random_light_transmitted(
+            sample_point.world_position,
+            sample_point.world_normal,
+            sample_point.geometric_world_normal,
+            rng,
+        ).light;
+        let light_cosine = saturate(dot(direct_lighting.wi, sample_point.world_normal));
+        reservoir.radiance = direct_lighting.radiance * light_cosine * (sample_point.material.base_color / PI);
+        reservoir.unbiased_contribution_weight = direct_lighting.inverse_pdf * direction_sample.inverse_pdf;
         return reservoir;
     }
 
@@ -199,12 +207,23 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
         sample_point.geometric_world_normal, sample_point.material.diffuse_transmission,
         view.world_position, ray.t, WORLD_CACHE_CELL_LIFETIME, rng);
     if cached.w < 0.0 {
-        // Preserve transport through several canopy layers when animated
-        // geometry invalidates entries faster than the deferred cache update.
-        // This bounded estimator already includes the endpoint's BSDF.
-        reservoir.radiance = shade_surface_scattering(sample_point,
-            normalize(world_position - sample_point.world_position), rng);
-        reservoir.unbiased_contribution_weight = direction_sample.inverse_pdf;
+        // Fallback for unfilled/cold cache cells: evaluate direct lighting on the
+        // hit point rather than pulling a second 4-bounce + 32-glass pathtracer
+        // call into `initial_and_temporal` (which doubles DXC register pressure).
+        let direct_lighting = sample_random_light_transmitted(
+            sample_point.world_position,
+            sample_point.world_normal,
+            sample_point.geometric_world_normal,
+            rng,
+        ).light;
+        let light_cosine = dot(direct_lighting.wi, sample_point.world_normal);
+        var diffuse_cosine = saturate(light_cosine);
+        if sample_point.material.diffuse_transmission > 0.0 {
+            let t = sample_point.material.diffuse_transmission;
+            diffuse_cosine = abs(light_cosine) * select(1.0 - t, t, light_cosine < 0.0);
+        }
+        reservoir.radiance = direct_lighting.radiance * diffuse_cosine * (sample_point.material.base_color / PI);
+        reservoir.unbiased_contribution_weight = direct_lighting.inverse_pdf * direction_sample.inverse_pdf;
         return reservoir;
     }
     reservoir.radiance = cached.rgb;
