@@ -285,11 +285,11 @@ priority = 0
 check-cfg = ["cfg(docsrs_dep)"]
 
 [dependencies.blake3]
-version = "=1.8.7"
+version = "1.8.7"
 optional = true
 
 [build-dependencies.blake3]
-version = "=1.8.7"
+version = "1.8.7"
 
 [build-dependencies.cc]
 version = "1.6.0"

@@ -203,6 +203,9 @@ mod runtime {
     }
     impl RuntimeCode {
         fn shutdown_provider() -> Self {
+            // Destroy any active FidelityFX FG contexts while the GPU keepalive is live.
+            #[cfg(feature = "fsr_frame_generation")]
+            solarik_fsr_wgpu::frame_generation::shutdown_presentation();
             // SDKs own feature/model DLL references and release them during native
             // shutdown while the queue/device keepalive still exists. Retain only
             // Streamline's core interposer past GPU destruction.

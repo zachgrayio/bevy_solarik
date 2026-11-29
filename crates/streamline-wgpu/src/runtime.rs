@@ -2352,6 +2352,35 @@ pub fn record_frame(
     Ok(out_state)
 }
 
+/// Pace the main-thread simulation start via `slReflexSleep` when Streamline
+/// Reflex is active. Acquires the runtime mutex only long enough to copy the
+/// function pointer and current frame token, then sleeps unlocked so the render
+/// and present threads are never blocked.
+pub fn reflex_sleep(frame_index: u32) {
+    let sleep_call = {
+        let guard = global_slot().lock().unwrap();
+        let Some(sl) = guard.as_ref() else {
+            return;
+        };
+        if sl.last_mode == DLSSG_MODE_OFF {
+            return;
+        }
+        sl.features
+            .reflex_sleep
+            .map(|sleep_fn| (sleep_fn, sl.core.sl_get_new_frame_token))
+    };
+    let Some((sleep_fn, get_token)) = sleep_call else {
+        return;
+    };
+    let mut token: *mut BaseStructure = ptr::null_mut();
+    let tok_res = unsafe { get_token(&mut token, &frame_index) };
+    if tok_res == SL_RESULT_OK && !token.is_null() {
+        unsafe {
+            log_native_failure("slReflexSleep", sleep_fn(token));
+        }
+    }
+}
+
 fn make_sl_resource(
     sl: &mut Streamline,
     view: &wgpu::TextureView,
