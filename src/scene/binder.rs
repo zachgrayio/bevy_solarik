@@ -598,6 +598,40 @@ pub(crate) fn prepare_raytracing_scene_bindings(
         || history_inputs_changed
         || collimated.is_changed()
         || fallback_texture.is_changed();
+    {
+        // TEMP DIAGNOSTIC (not for commit): which source makes history global.
+        use core::sync::atomic::{AtomicU32, Ordering as O};
+        static C: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+        for (i, hit) in [
+            true,
+            changes.global,
+            canopy.history_global_changed,
+            history_inputs_changed,
+            collimated.is_changed(),
+            fallback_texture.is_changed(),
+            !canopy.changed_bounds.is_empty(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if hit {
+                C[i].fetch_add(1, O::Relaxed);
+            }
+        }
+        if C[0].load(O::Relaxed) >= 240 {
+            let v: Vec<u32> = C.iter().map(|c| c.swap(0, O::Relaxed)).collect();
+            tracing::info!(
+                calls = v[0],
+                changes_global = v[1],
+                canopy_global = v[2],
+                history_inputs = v[3],
+                collimated = v[4],
+                fallback_texture = v[5],
+                canopy_bounds = v[6],
+                "SCENE_DIAG global history sources"
+            );
+        }
+    }
     bevy_render::diagnostic::profile_value(
         "scene.history_registry_changed",
         f64::from(detailed.is_changed() || gaussian.is_changed() || lommel.is_changed()),

@@ -455,6 +455,40 @@ pub fn solarik_lighting<const PRIMARY: bool>(
         && scene_bindings.history_regional
         && s.history
             .has_one_pending_event(scene_bindings.history_generation);
+    {
+        // TEMP DIAGNOSTIC (not for commit): why the view resets.
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering as O};
+        static C: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+        static LAST_GEN: AtomicU64 = AtomicU64::new(0);
+        let generation = scene_bindings.history_generation;
+        let previous = LAST_GEN.swap(generation, O::Relaxed);
+        for (i, hit) in [
+            true,
+            solarik_lighting.reset,
+            stable_radius == 0.0,
+            scene_bindings.history_stable_radius == 0.0,
+            generation.wrapping_sub(previous) > 1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if hit {
+                C[i].fetch_add(1, O::Relaxed);
+            }
+        }
+        if C[0].load(O::Relaxed) >= 240 {
+            let v: Vec<u32> = C.iter().map(|c| c.swap(0, O::Relaxed)).collect();
+            tracing::info!(
+                frames = v[0],
+                lighting_reset = v[1],
+                stable_zero = v[2],
+                published_zero = v[3],
+                generation_jumps = v[4],
+                generation,
+                "VIEW_DIAG reset reasons"
+            );
+        }
+    }
     let reset_flags = if solarik_lighting.reset || (stable_radius == 0.0 && !regional) {
         1u32
     } else if regional {
