@@ -5,7 +5,7 @@ use super::{
 };
 use crate::scene::RaytracingSceneBindings;
 #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-use bevy_anti_alias::dlss::ViewDlssRayReconstructionTextures;
+use bevy_anti_alias::dlss::{DlssRayReconstructionGuideStatus, ViewDlssRayReconstructionTextures};
 use bevy_asset::{AssetServer, Handle, load_embedded_asset};
 use bevy_core_pipeline::core_3d::Transparent3d;
 use bevy_core_pipeline::prepass::{
@@ -65,7 +65,8 @@ pub struct SolarikLightingPipelines {
     presample_light_tiles_pipeline: CachedComputePipelineId,
     di_initial_and_temporal_pipeline: CachedComputePipelineId,
     di_spatial_and_shade_pipeline: CachedComputePipelineId,
-    gi_initial_and_temporal_pipeline: CachedComputePipelineId,
+    gi_initial_sample_pipeline: CachedComputePipelineId,
+    gi_temporal_resample_pipeline: CachedComputePipelineId,
     gi_spatial_and_shade_pipeline: CachedComputePipelineId,
     view_pipelines: ViewPipelineVariants,
 }
@@ -93,6 +94,7 @@ type SolarikLightingViewQuery = (
     &'static PreviousViewUniformOffset,
     Option<&'static TemporalJitter>,
     Option<&'static ViewDlssRayReconstructionTextures>,
+    Option<&'static DlssRayReconstructionGuideStatus>,
 );
 
 /// Views whose raster panes are owned by the primary compositor this frame.
@@ -156,7 +158,8 @@ pub fn prepare_primary_glass(
         p.presample_light_tiles_pipeline,
         p.di_initial_and_temporal_pipeline,
         p.di_spatial_and_shade_pipeline,
-        p.gi_initial_and_temporal_pipeline,
+        p.gi_initial_sample_pipeline,
+        p.gi_temporal_resample_pipeline,
         p.gi_spatial_and_shade_pipeline,
     ];
     if ids
@@ -174,7 +177,7 @@ pub fn prepare_primary_glass(
         #[cfg(any(not(feature = "dlss"), feature = "force_disable_dlss"))]
         let (_, extracted, _, _, textures, _, _, _) = view;
         #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-        let (_, extracted, _, _, textures, _, _, _, rr_textures) = view;
+        let (_, extracted, _, _, textures, _, _, _, rr_textures, _) = view;
         #[cfg(any(not(feature = "dlss"), feature = "force_disable_dlss"))]
         let mode = ViewLightingMode::Standard;
         #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
@@ -250,6 +253,7 @@ pub fn solarik_lighting<const PRIMARY: bool>(
         previous_view_uniform_offset,
         temporal_jitter,
         view_dlss_rr_textures,
+        dlss_rr_guide_status,
     ) = view.into_inner();
 
     let owns_glass = primary_views
@@ -295,7 +299,8 @@ pub fn solarik_lighting<const PRIMARY: bool>(
         Some(presample_light_tiles_pipeline),
         Some(di_initial_and_temporal_pipeline),
         Some(di_spatial_and_shade_pipeline),
-        Some(gi_initial_and_temporal_pipeline),
+        Some(gi_initial_sample_pipeline),
+        Some(gi_temporal_resample_pipeline),
         Some(gi_spatial_and_shade_pipeline),
         Some(specular_gi_pipeline),
         Some(scene_bind_group),
@@ -324,7 +329,8 @@ pub fn solarik_lighting<const PRIMARY: bool>(
         pipeline_cache.get_compute_pipeline(pipelines.presample_light_tiles_pipeline),
         pipeline_cache.get_compute_pipeline(pipelines.di_initial_and_temporal_pipeline),
         pipeline_cache.get_compute_pipeline(pipelines.di_spatial_and_shade_pipeline),
-        pipeline_cache.get_compute_pipeline(pipelines.gi_initial_and_temporal_pipeline),
+        pipeline_cache.get_compute_pipeline(pipelines.gi_initial_sample_pipeline),
+        pipeline_cache.get_compute_pipeline(pipelines.gi_temporal_resample_pipeline),
         pipeline_cache.get_compute_pipeline(pipelines.gi_spatial_and_shade_pipeline),
         pipeline_cache.get_compute_pipeline(specular_gi_pipeline),
         &scene_bindings.bind_group,
@@ -722,28 +728,22 @@ pub fn solarik_lighting<const PRIMARY: bool>(
     if !direct_only {
         let d = diagnostics.time_span(&mut pass, "solarik_lighting/diffuse_indirect_lighting");
 
-        pass.set_pipeline(gi_initial_and_temporal_pipeline);
-        pass.set_immediates(
-            0,
-            bytemuck::cast_slice(&[
-                frame_index,
-                reset_flags,
-                render_frame,
-                stable_radius.to_bits(),
-            ]),
-        );
+        let gi_immediates = [
+            frame_index,
+            reset_flags,
+            render_frame,
+            stable_radius.to_bits(),
+        ];
+        pass.set_pipeline(gi_initial_sample_pipeline);
+        pass.set_immediates(0, bytemuck::cast_slice(&gi_immediates));
+        pass.dispatch_workgroups(dx, dy, 1);
+
+        pass.set_pipeline(gi_temporal_resample_pipeline);
+        pass.set_immediates(0, bytemuck::cast_slice(&gi_immediates));
         pass.dispatch_workgroups(dx, dy, 1);
 
         pass.set_pipeline(gi_spatial_and_shade_pipeline);
-        pass.set_immediates(
-            0,
-            bytemuck::cast_slice(&[
-                frame_index,
-                reset_flags,
-                render_frame,
-                stable_radius.to_bits(),
-            ]),
-        );
+        pass.set_immediates(0, bytemuck::cast_slice(&gi_immediates));
         pass.dispatch_workgroups(dx, dy, 1);
 
         d.end(&mut pass);
@@ -770,6 +770,15 @@ pub fn solarik_lighting<const PRIMARY: bool>(
     }
 
     drop(pass);
+    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+    if bind_group_resolve_dlss_rr_textures.is_some()
+        && resolve_dlss_rr_textures_pipeline.is_some()
+        && let Some(status) = dlss_rr_guide_status
+    {
+        // The base guide resolve and every optional later guide write are now
+        // recorded. Pending-pipeline returns above must never publish readiness.
+        status.mark_ready(render_frame);
+    }
     #[cfg(feature = "nrd")]
     if let Some(nrd_pipelines) = nrd_pipelines.as_deref() {
         let enabled = solarik_lighting.nrd && matches!(mode, ViewLightingMode::Standard);
@@ -1201,15 +1210,22 @@ pub fn init_solari_lighting_pipelines(
             None,
             vec![],
         ),
-        gi_initial_and_temporal_pipeline: create_pipeline(
-            "solarik_lighting_gi_initial_and_temporal_pipeline",
-            "initial_and_temporal",
+        gi_initial_sample_pipeline: create_pipeline(
+            "solarik_lighting_gi_initial_sample_pipeline",
+            "initial_sample",
             load_embedded_asset!(asset_server.as_ref(), "restir_gi.wesl"),
             None,
             vec![
                 "WORLD_CACHE_FIRST_BOUNCE_LIGHT_LEAK_PREVENTION".into(),
                 "FOLIAGE_TRANSMISSION".into(),
             ],
+        ),
+        gi_temporal_resample_pipeline: create_pipeline(
+            "solarik_lighting_gi_temporal_resample_pipeline",
+            "temporal_resample",
+            load_embedded_asset!(asset_server.as_ref(), "restir_gi.wesl"),
+            None,
+            vec![],
         ),
         gi_spatial_and_shade_pipeline: create_pipeline(
             "solarik_lighting_gi_spatial_and_shade_pipeline",

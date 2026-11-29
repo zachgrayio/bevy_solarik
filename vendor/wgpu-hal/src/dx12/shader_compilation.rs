@@ -374,6 +374,8 @@ fn compile_dxc(
     profiling::scope!("compile_dxc");
 
     let source_name = source_name.and_then(|cstr| cstr.to_str().ok());
+    let diagnostic_name = source_name.unwrap_or("<unnamed>");
+    let diagnostic_entry = raw_ep;
 
     let source_name = source_name.map(OPCWSTR::new);
     let raw_ep = OPCWSTR::new(raw_ep);
@@ -424,9 +426,38 @@ fn compile_dxc(
         Encoding: Dxc::DXC_CP_UTF8.0,
     };
 
+    let cache_path = dxil_cache_path(
+        source,
+        diagnostic_entry,
+        stage_bit,
+        device
+            .shared
+            .private_caps
+            .instance_flags
+            .contains(wgt::InstanceFlags::DEBUG),
+        device
+            .features
+            .intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16),
+    );
+    if let Some(ref path) = cache_path {
+        if let Ok(bytes) = std::fs::read(path) {
+            if bytes.len() >= 4 && &bytes[..4] == b"DXBC" {
+                log::debug!(
+                    target: "solarik_dxc_timing",
+                    "DXC_CACHE_HIT name={diagnostic_name} entry={diagnostic_entry} bytes={}",
+                    bytes.len()
+                );
+                return Ok(crate::dx12::CompiledShader::Precompiled(bytes));
+            }
+        }
+    }
+
+    let compile_started = std::time::Instant::now();
+    log::info!(target: "solarik_dxc_timing", "DXC_COMPILE_BEGIN name={diagnostic_name} entry={diagnostic_entry} source_bytes={}", source.len());
     let compile_res: Dxc::IDxcResult =
         unsafe { compiler.Compile(&buffer, Some(&compile_args), None) }
             .into_device_result("Compile")?;
+    log::info!(target: "solarik_dxc_timing", "DXC_COMPILE_END name={diagnostic_name} entry={diagnostic_entry} elapsed_ms={:.3}", compile_started.elapsed().as_secs_f64() * 1000.0);
 
     drop(compile_args);
     drop(source_name);
@@ -446,5 +477,67 @@ fn compile_dxc(
 
     let blob = get_output::<Dxc::IDxcBlob>(&compile_res, Dxc::DXC_OUT_OBJECT)?;
 
+    if let Some(ref path) = cache_path {
+        let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
+        let size = unsafe { blob.GetBufferSize() };
+        if !ptr.is_null() && size >= 4 {
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, size) };
+            if &bytes[..4] == b"DXBC" {
+                write_dxil_cache_atomic(path, bytes);
+            }
+        }
+    }
+
     Ok(crate::dx12::CompiledShader::Dxc(blob))
+}
+
+fn dxil_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("WGPU_DXIL_CACHE_DIR") {
+        let path = PathBuf::from(dir);
+        if !path.as_os_str().is_empty() {
+            return Some(path);
+        }
+    }
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("BARD/shader-cache/dxil"))
+}
+
+fn dxil_cache_path(
+    source: &str,
+    entry: &str,
+    stage: wgt::ShaderStages,
+    debug: bool,
+    enable_16bit: bool,
+) -> Option<PathBuf> {
+    let dir = dxil_cache_dir()?;
+    // FNV-1a 128-bit hash of (version, stage, flags, entry, source) — zero extra deps.
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x100000001b3) ^ b as u64;
+        }
+    };
+    mix(b"DXIL_V1\0");
+    mix(&stage.bits().to_le_bytes());
+    mix(&[u8::from(debug), u8::from(enable_16bit)]);
+    mix(entry.as_bytes());
+    mix(&[0]);
+    mix(source.as_bytes());
+    Some(dir.join(format!("{h1:016x}{h2:016x}.dxil")))
+}
+
+fn write_dxil_cache_atomic(path: &std::path::Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+    let _ = std::fs::remove_file(&tmp);
 }

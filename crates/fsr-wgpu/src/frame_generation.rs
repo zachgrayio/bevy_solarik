@@ -548,6 +548,35 @@ impl Presentation {
     }
 }
 
+/// Tear down any active FidelityFX frame-generation contexts and swapchain hooks
+/// while the GPU device is still alive. Safe to call when FSR FG is inactive.
+pub fn shutdown_presentation() {
+    let mut guard = presentation();
+    let Some(mut state) = guard.take() else {
+        return;
+    };
+    let is_vulkan = state.vulkan.is_some();
+    state.frame_generation = None;
+    if let Some((mut context, _)) = state.swapchain.take() {
+        if is_vulkan {
+            context.wait_for_presents_vulkan();
+        }
+        drop(context);
+    }
+    ACTIVE.store(false, Ordering::Release);
+    LAST_PRESENT_COUNT.store(0, Ordering::Relaxed);
+    drop(state);
+    drop(guard);
+    if is_vulkan {
+        wgpu::hal::vulkan::set_swapchain_interceptor(
+            wgpu::hal::vulkan::VulkanSwapchainInterceptor::default(),
+        );
+    } else {
+        #[cfg(windows)]
+        wgpu::hal::dx12::set_swapchain_hooks(wgpu::hal::dx12::Dx12SwapchainHooks::default());
+    }
+}
+
 static PRESENTATION: Mutex<Option<Presentation>> = Mutex::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RENDERED: AtomicU64 = AtomicU64::new(0);
@@ -580,15 +609,14 @@ pub fn install_presentation(
     install_provider_messages(library);
     if let Some(vulkan) = VulkanPresentation::from_device(device)? {
         *presentation() = Some(Presentation::new(library, Some(vulkan)));
-        wgpu::hal::vulkan::set_swapchain_interceptor(
+        wgpu::hal::vulkan::merge_swapchain_interceptor(
             wgpu::hal::vulkan::VulkanSwapchainInterceptor {
                 create_swapchain: Some(vk_create_swapchain),
                 destroy_swapchain: Some(vk_destroy_swapchain),
                 get_swapchain_images: Some(vk_get_swapchain_images),
                 acquire_next_image: Some(vk_acquire_next_image),
                 queue_present: Some(vk_queue_present),
-                on_present_start: None,
-                on_present_end: None,
+                ..Default::default()
             },
         );
         return Ok(PresentationBackend::Vulkan);
@@ -596,10 +624,11 @@ pub fn install_presentation(
     #[cfg(windows)]
     if crate::dx12::device_ptr(device).is_some() {
         *presentation() = Some(Presentation::new(library, None));
-        let mut hooks = wgpu::hal::dx12::swapchain_hooks();
-        hooks.create_swapchain_for_hwnd = Some(dx12_create_swapchain_for_hwnd);
-        hooks.on_presented = Some(count_present);
-        wgpu::hal::dx12::set_swapchain_hooks(hooks);
+        wgpu::hal::dx12::merge_swapchain_hooks(wgpu::hal::dx12::Dx12SwapchainHooks {
+            create_swapchain_for_hwnd: Some(dx12_create_swapchain_for_hwnd),
+            on_presented: Some(count_present),
+            ..Default::default()
+        });
         return Ok(PresentationBackend::Dx12);
     }
     Err(Error::NoVulkan)
@@ -1288,15 +1317,22 @@ unsafe extern "system" fn vk_destroy_swapchain(
     }
     // Teardown order: disable frame generation, wait for in-flight presents,
     // destroy the swapchain context, then the swapchain itself.
+    // Note: `replacement.destroy` is owned by the FFX swapchain context — call it
+    // BEFORE dropping `context` (which calls `ffxDestroyContext` and tears down
+    // the internal swapchain/present worker).
     vulkan.fg_swapchain = vk::SwapchainKHR::null();
     vulkan.replacement = None;
     state.frame_generation = None;
     if let Some((mut context, _)) = state.swapchain.take() {
         context.wait_for_presents_vulkan();
+        // SAFETY: the provider's destroy, called while its context is still valid.
+        unsafe { (replacement.destroy)(device, swapchain, allocator, ptr::null_mut()) };
+        drop(context);
+    } else {
+        // SAFETY: fallback to the real Vulkan destroy if context was already gone.
+        unsafe { (vulkan.real.destroy_swapchain_khr)(device, swapchain, allocator) };
     }
     ACTIVE.store(false, Ordering::Release);
-    // SAFETY: the provider's destroy, called after its context is gone.
-    unsafe { (replacement.destroy)(device, swapchain, allocator, ptr::null_mut()) };
 }
 
 unsafe extern "system" fn vk_get_swapchain_images(
