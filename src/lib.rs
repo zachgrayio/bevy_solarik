@@ -56,8 +56,8 @@ pub mod prelude {
     pub use crate::realtime::{FsrQualityMode, FsrUpscaler, FsrUpscalerSupported};
     pub use crate::realtime::{SolariQuality, SolarikLighting};
     pub use crate::scene::{
-        RaytracingAssembly3d, RaytracingAssemblyPart, RaytracingMesh3d, SolarikAlphaTesting,
-        SolarikRaySettings, SolarikSkyLight,
+        LightingHistoryPolicy, RaytracingAssembly3d, RaytracingAssemblyPart, RaytracingMesh3d,
+        SolarikAlphaTesting, SolarikRaySettings, SolarikSkyLight,
     };
 }
 

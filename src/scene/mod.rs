@@ -26,6 +26,7 @@ mod types;
 
 use bevy_shader::load_shader_library;
 pub use binder::{RaytracingSceneBindings, SolarikAlphaTesting, SolarikSkyLight};
+pub use history::{LightingHistoryPolicy, MAX_CONTINUOUS_SUN_STEP};
 pub use ray_settings::SolarikRaySettings;
 pub use types::RaytracingMesh3d;
 
@@ -81,6 +82,7 @@ impl Plugin for RaytracingScenePlugin {
         app.init_resource::<SolarikSkyLight>();
         app.init_resource::<SolarikAlphaTesting>();
         app.init_resource::<SolarikRaySettings>();
+        app.init_resource::<LightingHistoryPolicy>();
     }
 
     fn finish(&self, app: &mut App) {
@@ -110,6 +112,7 @@ impl Plugin for RaytracingScenePlugin {
             ExtractResourcePlugin::<SolarikSkyLight>::default(),
             ExtractResourcePlugin::<SolarikAlphaTesting>::default(),
             ExtractResourcePlugin::<SolarikRaySettings>::default(),
+            ExtractResourcePlugin::<LightingHistoryPolicy>::default(),
         ));
 
         let render_app = app.sub_app_mut(RenderApp);
@@ -121,6 +124,7 @@ impl Plugin for RaytracingScenePlugin {
         render_app.init_resource::<SolarikSkyLight>();
         render_app.init_resource::<SolarikAlphaTesting>();
         render_app.init_resource::<SolarikRaySettings>();
+        render_app.init_resource::<LightingHistoryPolicy>();
 
         let scene_bindings =
             RaytracingSceneBindings::for_device(render_app.world().resource::<RenderDevice>());

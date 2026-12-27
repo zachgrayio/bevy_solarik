@@ -246,7 +246,7 @@ fn resource_user_roots_match_full_parts_at_forest_scale_and_after_replacement() 
             .is_empty()
     );
     // Global history invalidation remains separate from per-source transform work.
-    changes.global = true;
+    changes.emitters = true;
     assert!(
         state
             .get(&world)

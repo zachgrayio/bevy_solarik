@@ -41,7 +41,10 @@ pub(super) struct Dependencies {
 pub(super) struct Changes {
     pub meshes: HashSet<AssetId<Mesh>>,
     pub materials: HashSet<AssetId<StandardMaterial>>,
-    pub global: bool,
+    /// The sky, weather or BRDF table image was replaced.
+    pub environment: bool,
+    /// A used emissive material changed, or a used material is unknown.
+    pub emitters: bool,
     old_bounds: HashMap<AssetId<Mesh>, Option<Bounds>>,
     old_emitters: HashSet<AssetId<StandardMaterial>>,
 }
@@ -158,7 +161,7 @@ impl Dependencies {
             .into_iter()
             .map(|id| image_state(images, id))
             .collect::<Vec<_>>();
-        changes.global = !self.global_images.is_empty() && globals != self.global_images;
+        changes.environment = !self.global_images.is_empty() && globals != self.global_images;
         self.global_images = globals;
         let mut next_meshes = HashMap::default();
         for id in mesh_ids {
@@ -197,7 +200,7 @@ impl Dependencies {
             }
             if state.as_ref() != old {
                 changes.materials.insert(id);
-                changes.global |=
+                changes.emitters |=
                     old.is_some_and(|m| m.emitter) || state.as_ref().is_none_or(|s| s.emitter);
             }
             if let Some(state) = state {
