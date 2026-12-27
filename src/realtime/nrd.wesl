@@ -43,7 +43,8 @@ fn prepare_nrd(@builtin(global_invocation_id) gid: vec3u) {
     let specular_factor = max(mix(vec3f(0.16 * s.material.reflectance * s.material.reflectance), s.material.base_color, s.material.metallic), vec3f(0.01));
     let d = textureLoad(raw_diffuse, p, 0);
     let r = textureLoad(raw_specular, p, 0);
-    textureStore(normal_out, p, encode_normal(s.world_normal, s.material.roughness));
+    // NRD's "linear roughness" is sqrt(alpha), the perceptual roughness; `roughness` is alpha.
+    textureStore(normal_out, p, encode_normal(s.world_normal, s.material.perceptual_roughness));
     textureStore(view_z_out, p, vec4f(max(-(view.view_from_world * vec4f(s.world_position, 1.0)).z, 0.0)));
     textureStore(diffuse_in, p, vec4f(max(d.rgb / diffuse_factor, vec3f(0.0)), min(d.a, 65504.0)));
     textureStore(specular_in, p, vec4f(max(r.rgb / specular_factor, vec3f(0.0)), min(r.a, 65504.0)));

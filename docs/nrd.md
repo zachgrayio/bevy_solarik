@@ -46,8 +46,8 @@ must be explicitly requested. Unsupported hardware must retain a raster fallback
 
 ReSTIR DI/GI and glossy tracing publish separate exposed diffuse/specular radiance
 and unnormalized hit distances. Preparation demodulates material color and writes
-motion (current minus previous UV), world normals, linear roughness and positive
-view-Z. The bridge reverses the motion convention for NRD. Resolve remodulates
+motion (current minus previous UV), world normals, linear roughness (NRD's term for
+`sqrt(alpha)`, Solarik's `perceptual_roughness`) and positive view-Z. The bridge reverses the motion convention for NRD. Resolve remodulates
 filtered lighting and adds emission. Depth-zero and non-deferred pixels are excluded.
 Forward opaque/masked actors and transparency render after the opaque resolve.
 Primary glass/foliage retain their existing compositors; they are not independently
