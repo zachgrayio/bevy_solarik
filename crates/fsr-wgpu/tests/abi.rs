@@ -48,7 +48,16 @@ fn mip_bias_and_jitter_stay_bounded() {
         assert!((-0.5..=0.5).contains(&x));
         assert!((-0.5..=0.5).contains(&y));
     }
-    assert!(QualityMode::Performance.jitter_phase_count(1920) >= 8);
+    // FSR's documented sequence length: 8 * (display / render)^2.
+    for (mode, phases) in [
+        (QualityMode::NativeAA, 8),
+        (QualityMode::Quality, 18),
+        (QualityMode::Balanced, 23),
+        (QualityMode::Performance, 32),
+        (QualityMode::UltraPerformance, 72),
+    ] {
+        assert_eq!(mode.jitter_phase_count(1920), phases, "{mode:?}");
+    }
 }
 
 #[test]

@@ -13,6 +13,7 @@
 //! (depth, motion vectors, camera), and the swapchain generates and paces the
 //! extra frame at present. [`present_counters`] reports rendered vs presented.
 
+use crate::camera_planes::camera_planes;
 use bevy_app::{App, Plugin};
 use bevy_camera::{MainPassResolutionOverride, Projection};
 use bevy_core_pipeline::{
@@ -504,43 +505,6 @@ fn mat4_to_row_major(m: Mat4) -> [[f32; 4]; 4] {
     m.to_cols_array_2d()
 }
 
-/// FidelityFX depth convention and camera planes for a Bevy projection.
-#[cfg_attr(not(feature = "fsr_frame_generation"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct FgCamera {
-    create_flags: u32,
-    near: f32,
-    far: f32,
-    fov_y: f32,
-}
-
-/// Bevy perspective cameras use reversed, infinite-far depth
-/// (`w_axis = (0, 0, near, 0)`); orthographic cameras use reversed finite depth
-/// (`ndc_z = z / (far - near) + far / (far - near)`).
-#[cfg_attr(not(feature = "fsr_frame_generation"), allow(dead_code))]
-fn fg_camera(clip_from_view: Mat4) -> FgCamera {
-    const DEPTH_INVERTED: u32 = 1 << 3;
-    const DEPTH_INFINITE: u32 = 1 << 4;
-    if clip_from_view.w_axis.w == 0.0 {
-        let near = clip_from_view.w_axis.z;
-        FgCamera {
-            create_flags: DEPTH_INVERTED | DEPTH_INFINITE,
-            near,
-            far: near * 1.0e6,
-            fov_y: 2.0 * (1.0 / clip_from_view.y_axis.y).atan(),
-        }
-    } else {
-        let scale = clip_from_view.z_axis.z;
-        let far = clip_from_view.w_axis.z / scale;
-        FgCamera {
-            create_flags: DEPTH_INVERTED,
-            near: far - 1.0 / scale,
-            far,
-            fov_y: core::f32::consts::FRAC_PI_4,
-        }
-    }
-}
-
 fn run_frame_generation(
     view: ViewQuery<(
         &ExtractedView,
@@ -611,11 +575,10 @@ fn run_frame_generation(
             },
             ..Default::default()
         };
-        let camera_planes = fg_camera(clip_from_view);
-        constants.camera_near = camera_planes.near;
-        constants.camera_far =
-            projection_info.map_or(camera_planes.far, |projection| projection.far());
-        constants.camera_fov = camera_planes.fov_y;
+        let planes = camera_planes(clip_from_view);
+        constants.camera_near = planes.near;
+        constants.camera_far = projection_info.map_or(planes.far, |projection| projection.far());
+        constants.camera_fov = planes.fov_y;
         constants.orthographic_projection = if clip_from_view.w_axis.w == 0.0 {
             solarik_streamline_wgpu::abi::BOOLEAN_FALSE
         } else {
@@ -689,13 +652,13 @@ fn run_frame_generation(
                 motion_vectors,
             );
         }
-        let fg_camera = fg_camera(clip_from_view);
+        let planes = camera_planes(clip_from_view);
         let inputs = FrameInputs {
             enabled,
             display_size: [display_size.x, display_size.y],
             max_render_size: [display_size.x, display_size.y],
             backbuffer_format,
-            create_flags: fg_camera.create_flags
+            create_flags: planes.depth_flags
                 | if fsr_log.debug_checks {
                     solarik_fsr_wgpu::effects::framegeneration_create_flags::ENABLE_DEBUG_CHECKING
                 } else {
@@ -710,9 +673,9 @@ fn run_frame_generation(
                 motion_vector_scale: (-render_size.as_vec2()).to_array(),
                 frame_time_delta_ms,
                 reset: settings.reset,
-                camera_near: fg_camera.near,
-                camera_far: fg_camera.far,
-                camera_fov_angle_vertical: fg_camera.fov_y,
+                camera_near: planes.near,
+                camera_far: planes.far,
+                camera_fov_angle_vertical: planes.fov_y,
                 view_space_to_meters_factor: 1.0,
                 camera_position: extracted_view.world_from_view.translation().into(),
                 camera_up: extracted_view.world_from_view.up().as_vec3().into(),
@@ -764,8 +727,7 @@ fn run_frame_generation(
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameGenerationProviderPreference, fg_camera};
-    use bevy_math::Mat4;
+    use super::FrameGenerationProviderPreference;
 
     #[test]
     fn provider_preference_parses_all_aliases_and_policies() {
@@ -799,22 +761,5 @@ mod tests {
         assert!(Pref::FidelityFx.allows_fidelityfx());
         assert!(!Pref::Disabled.allows_streamline_dlss_g());
         assert!(!Pref::Disabled.allows_fidelityfx());
-    }
-
-    #[test]
-    fn perspective_cameras_use_inverted_infinite_depth() {
-        let fov = 0.9_f32;
-        let camera = fg_camera(Mat4::perspective_infinite_reverse_rh(fov, 16.0 / 9.0, 0.1));
-        assert_eq!(camera.create_flags, (1 << 3) | (1 << 4));
-        assert!((camera.near - 0.1).abs() < 1e-6);
-        assert!((camera.fov_y - fov).abs() < 1e-5);
-    }
-
-    #[test]
-    fn orthographic_cameras_recover_reversed_finite_planes() {
-        let camera = fg_camera(Mat4::orthographic_rh(-8.0, 8.0, -4.5, 4.5, 500.0, 0.5));
-        assert_eq!(camera.create_flags, 1 << 3);
-        assert!((camera.near - 0.5).abs() < 1e-3);
-        assert!((camera.far - 500.0).abs() < 1e-2);
     }
 }

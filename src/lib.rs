@@ -13,6 +13,12 @@ pub(crate) fn load_cloud_field(app: &mut bevy_app::App) {
 }
 
 pub mod atmosphere;
+#[cfg(any(
+    feature = "fsr",
+    feature = "dlss_frame_generation",
+    feature = "fsr_frame_generation"
+))]
+mod camera_planes;
 pub mod capabilities;
 pub mod coarse_appearance;
 pub mod coarse_cache;

@@ -7,6 +7,7 @@
 //! identically on **both** raster and ray-traced cameras, on **both** DX12 and Vulkan.
 
 use super::FsrQualityMode;
+use crate::camera_planes::camera_planes;
 use bevy_app::{App, Plugin};
 use bevy_camera::{
     Camera, Camera3d, CameraMainTextureUsages, Hdr, MainPassResolutionOverride, Projection,
@@ -28,7 +29,10 @@ use bevy_render::{
     view::{ExtractedView, ViewTarget, prepare_view_targets},
 };
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Instant};
+
+/// Frame time reported for the first dispatch, before an interval has been measured.
+const NOMINAL_FRAME_TIME_MS: f32 = 1000.0 / 60.0;
 
 /// Inserted on the main [`App`] when the runtime `FidelityFX` FSR provider loaded
 /// cleanly for the active graphics backend (Vulkan or DX12).
@@ -205,7 +209,7 @@ fn prepare_fsr_upscaler(
         }
 
         let create_flags = solarik_fsr_wgpu::flags::HIGH_DYNAMIC_RANGE
-            | solarik_fsr_wgpu::flags::DEPTH_INVERTED
+            | camera_planes(view.clip_from_view).depth_flags
             | solarik_fsr_wgpu::flags::AUTO_EXPOSURE;
         tracing::info!(
             ?render_resolution,
@@ -245,6 +249,7 @@ fn prepare_fsr_upscaler(
 
 fn run_fsr_upscaler(
     view: ViewQuery<(
+        &ExtractedView,
         &FsrUpscaler,
         &FsrRenderContext,
         &MainPassResolutionOverride,
@@ -253,10 +258,18 @@ fn run_fsr_upscaler(
         &ViewPrepassTextures,
     )>,
     render_device: Res<RenderDevice>,
+    mut last_dispatch: Local<Option<Instant>>,
     mut ctx: RenderContext,
 ) {
-    let (fsr, fsr_ctx, resolution_override, temporal_jitter, view_target, prepass_textures) =
-        view.into_inner();
+    let (
+        extracted_view,
+        fsr,
+        fsr_ctx,
+        resolution_override,
+        temporal_jitter,
+        view_target,
+        prepass_textures,
+    ) = view.into_inner();
     let (Some(prepass_depth), Some(prepass_motion)) =
         (&prepass_textures.depth, &prepass_textures.motion_vectors)
     else {
@@ -279,6 +292,14 @@ fn run_fsr_upscaler(
         label: Some("fsr_upscaler"),
     });
 
+    let planes = camera_planes(extracted_view.clip_from_view);
+    let now = Instant::now();
+    let frame_time_delta_ms = last_dispatch
+        .replace(now)
+        .map_or(NOMINAL_FRAME_TIME_MS, |last| {
+            (now - last).as_secs_f32() * 1000.0
+        });
+
     let dispatch_result = {
         let mut context = fsr_ctx.context.lock().expect("FSR context mutex poisoned");
         context.dispatch(solarik_fsr_wgpu::Dispatch {
@@ -294,12 +315,12 @@ fn run_fsr_upscaler(
             render_size: [render_resolution.x, render_resolution.y],
             upscale_size: [upscale_resolution.x, upscale_resolution.y],
             sharpness: fsr.sharpness,
-            frame_time_delta_ms: 16.67,
+            frame_time_delta_ms,
             pre_exposure: 1.0,
             reset: fsr.reset,
-            camera_near: 0.1,
-            camera_far: 1000.0,
-            camera_fov_angle_vertical: core::f32::consts::FRAC_PI_4,
+            camera_near: planes.near,
+            camera_far: planes.far,
+            camera_fov_angle_vertical: planes.fov_y,
             view_space_to_meters_factor: 1.0,
             flags: 0,
             encoder: &mut fsr_encoder,
