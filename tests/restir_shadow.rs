@@ -50,6 +50,7 @@ fn restir_shadow_gpu() {
             "reservoir_valid",
             "merge_reservoirs",
             "resolved_reservoir_contribution",
+            "light_target_function",
             "shade_di_reservoir",
         ] {
             source.push_str(&function(di, name));
@@ -70,7 +71,7 @@ fn restir_shadow_gpu() {
         });
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 3 * 16,
+            size: 4 * 16,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -141,6 +142,11 @@ fn restir_shadow_gpu() {
                 (samples[2][0] - 2.0).abs() < 2e-4,
                 "UCW changed: {samples:?}"
             );
+            // A glossy receiver ranks lights by diffuse plus specular; a mirror-like
+            // one leaves specular to the GI pass; a light behind it never ranks.
+            for (value, expected) in samples[3].iter().zip([4.0, 1.0, 0.0]) {
+                assert!((value - expected).abs() < 2e-4, "target: {samples:?}");
+            }
             drop(data);
             readback.unmap();
         }

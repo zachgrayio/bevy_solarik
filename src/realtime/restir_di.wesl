@@ -9,6 +9,7 @@ import bevy_render::view::View;
 import bevy_solarik::scene::brdf::evaluate_diffuse_brdf;
 import bevy_solarik::scene::brdf::evaluate_specular_brdf;
 import bevy_solarik::realtime::gbuffer_utils::gpixel_resolve;
+import bevy_solarik::realtime::gbuffer_utils::ResolvedGPixel;
 import bevy_solarik::realtime::gbuffer_utils::pixel_dissimilar;
 import bevy_solarik::realtime::gbuffer_utils::permute_pixel;
 import bevy_solarik::realtime::gbuffer_utils::raster_reconstruction_error;
@@ -75,11 +76,9 @@ fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin
     }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
 
-    let diffuse_brdf = surface.material.base_color / PI;
-    let initial_reservoir = generate_initial_reservoir(surface.world_position, surface.world_normal, diffuse_brdf, workgroup_id.xy, &rng);
-    let temporal = load_temporal_reservoir(global_id.xy, depth, surface.world_position, surface.world_normal);
-    let merge_result = merge_reservoirs(initial_reservoir, surface.world_position, surface.world_normal, diffuse_brdf,
-        temporal.reservoir, temporal.world_position, temporal.world_normal, temporal.diffuse_brdf, &rng);
+    let initial_reservoir = generate_initial_reservoir(surface, workgroup_id.xy, &rng);
+    let temporal = load_temporal_reservoir(global_id.xy, depth, surface);
+    let merge_result = merge_reservoirs(initial_reservoir, surface, temporal.reservoir, temporal.surface, &rng);
 
     store_reservoir_b(global_id.xy, merge_result.merged_reservoir);
 }
@@ -99,11 +98,9 @@ fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
 
-    let diffuse_brdf = surface.material.base_color / PI;
     let input_reservoir = load_reservoir_b(global_id.xy);
-    let spatial = load_spatial_reservoir(global_id.xy, depth, surface.world_position, surface.world_normal, &rng);
-    let merge_result = merge_reservoirs(input_reservoir, surface.world_position, surface.world_normal, diffuse_brdf,
-        spatial.reservoir, spatial.world_position, spatial.world_normal, spatial.diffuse_brdf, &rng);
+    let spatial = load_spatial_reservoir(global_id.xy, depth, surface, &rng);
+    let merge_result = merge_reservoirs(input_reservoir, surface, spatial.reservoir, spatial.surface, &rng);
     let combined_reservoir = merge_result.merged_reservoir;
 
     // Reusable weights use an unoccluded target in both resampling modes.
@@ -145,7 +142,7 @@ fn shade_di_reservoir(result: ReservoirMergeResult, world_position: vec3<f32>, w
     return result.selected_sample_radiance * result.merged_reservoir.unbiased_contribution_weight * transmission.rgb;
 }
 
-fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>, diffuse_brdf: vec3<f32>, workgroup_id: vec2<u32>, rng: ptr<function, u32>) -> Reservoir {
+fn generate_initial_reservoir(surface: ResolvedGPixel, workgroup_id: vec2<u32>, rng: ptr<function, u32>) -> Reservoir {
     var workgroup_rng = (workgroup_id.x * 5782582u) + workgroup_id.y;
     let light_tile_start = rand_range_u(128u, &workgroup_rng) * 1024u;
 
@@ -158,9 +155,9 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
     for (var i = 0u; i < INITIAL_SAMPLES; i++) {
         let tile_sample = light_tile_start + rand_range_u(1024u, rng);
         let resolved_light_sample = unpack_resolved_light_sample(light_tile_resolved_samples[tile_sample], view.exposure);
-        let light_contribution = calculate_resolved_light_contribution(resolved_light_sample, world_position, world_normal);
+        let light_contribution = calculate_resolved_light_contribution(resolved_light_sample, surface.world_position, surface.world_normal);
 
-        let target_function = luminance(light_contribution.radiance * diffuse_brdf * saturate(dot(light_contribution.wi, world_normal)));
+        let target_function = light_target_function(light_contribution.radiance, light_contribution.wi, surface);
         let resampling_weight = mis_weight * (target_function * light_contribution.inverse_pdf);
 
         weight_sum += resampling_weight;
@@ -184,7 +181,7 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
     return reservoir;
 }
 
-fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3<f32>, world_normal: vec3<f32>) -> NeighborInfo {
+fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, surface: ResolvedGPixel) -> NeighborInfo {
     let motion_vector = textureLoad(motion_vectors, pixel_id, 0).xy;
     let temporal_pixel_id_float = round(vec2<f32>(pixel_id) - (motion_vector * view.main_pass_viewport.zw));
     var point_temporal_pixel_id = vec2<u32>(temporal_pixel_id_float);
@@ -192,7 +189,7 @@ fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3
     // DI reservoirs retain unoccluded weights; final visibility is traced now.
     // Global events and the legacy radius path keep their full fallback.
     if (lighting_constants.reset & 1u) != 0u || (lighting_constants.reset & 6u) == 2u {
-        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), vec3(0.0));
+        return NeighborInfo(empty_reservoir(), surface);
     }
 
     if any(temporal_pixel_id_float < vec2(0.0)) || any(temporal_pixel_id_float >= view.main_pass_viewport.zw) {
@@ -200,14 +197,14 @@ fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3
     }
 
     let permuted_temporal_pixel_id = permute_pixel(point_temporal_pixel_id, lighting_constants.frame_index, view.main_pass_viewport.zw);
-    var temporal = load_temporal_reservoir_inner(permuted_temporal_pixel_id, depth, world_position, world_normal);
+    var temporal = load_temporal_reservoir_inner(permuted_temporal_pixel_id, depth, surface);
 
     // Check if the light selected in the previous frame no longer exists in the current frame (e.g. entity despawned)
     let previous_light_id = temporal.reservoir.sample.light_id >> 16u;
     let triangle_id = temporal.reservoir.sample.light_id & 0xFFFFu;
     let light_id = previous_frame_light_id_translations[previous_light_id];
     if light_id == LIGHT_NOT_PRESENT_THIS_FRAME {
-        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), vec3(0.0));
+        return NeighborInfo(empty_reservoir(), surface);
     }
     temporal.reservoir.sample.light_id = (light_id << 16u) | triangle_id;
 
@@ -216,35 +213,33 @@ fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3
     return temporal;
 }
 
-fn load_temporal_reservoir_inner(temporal_pixel_id: vec2<u32>, depth: f32, world_position: vec3<f32>, world_normal: vec3<f32>) -> NeighborInfo {
+fn load_temporal_reservoir_inner(temporal_pixel_id: vec2<u32>, depth: f32, surface: ResolvedGPixel) -> NeighborInfo {
     // Check if the pixel features have changed heavily between the current and previous frame
     let temporal_depth = textureLoad(previous_depth_buffer, temporal_pixel_id, 0);
     let temporal_surface = gpixel_resolve(textureLoad(previous_gbuffer, temporal_pixel_id, 0), temporal_depth, temporal_pixel_id, view.main_pass_viewport.zw, previous_view.world_from_clip);
-    let temporal_diffuse_brdf = temporal_surface.material.base_color / PI;
-    if pixel_dissimilar(depth, world_position, temporal_surface.world_position, world_normal, temporal_surface.world_normal, view) {
-        return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), vec3(0.0));
+    if pixel_dissimilar(depth, surface.world_position, temporal_surface.world_position, surface.world_normal, temporal_surface.world_normal, view) {
+        return NeighborInfo(empty_reservoir(), surface);
     }
 
     let temporal_reservoir = load_reservoir_a(temporal_pixel_id);
-    return NeighborInfo(temporal_reservoir, temporal_surface.world_position, temporal_surface.world_normal, temporal_diffuse_brdf);
+    return NeighborInfo(temporal_reservoir, temporal_surface);
 }
 
-fn load_spatial_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3<f32>, world_normal: vec3<f32>, rng: ptr<function, u32>) -> NeighborInfo {
+fn load_spatial_reservoir(pixel_id: vec2<u32>, depth: f32, surface: ResolvedGPixel, rng: ptr<function, u32>) -> NeighborInfo {
     for (var i = 0u; i < max(1u, quality.spatial_taps); i++) {
         let spatial_pixel_id = get_neighbor_pixel_id(pixel_id, SPATIAL_REUSE_RADIUS_PIXELS, rng);
 
         let spatial_depth = textureLoad(depth_buffer, spatial_pixel_id, 0);
         let spatial_surface = gpixel_resolve(textureLoad(gbuffer, spatial_pixel_id, 0), spatial_depth, spatial_pixel_id, view.main_pass_viewport.zw, view.world_from_clip);
-        let spatial_diffuse_brdf = spatial_surface.material.base_color / PI;
-        if pixel_dissimilar(depth, world_position, spatial_surface.world_position, world_normal, spatial_surface.world_normal, view) {
+        if pixel_dissimilar(depth, surface.world_position, spatial_surface.world_position, surface.world_normal, spatial_surface.world_normal, view) {
             continue;
         }
 
         let spatial_reservoir = load_reservoir_b(spatial_pixel_id);
-        return NeighborInfo(spatial_reservoir, spatial_surface.world_position, spatial_surface.world_normal, spatial_diffuse_brdf);
+        return NeighborInfo(spatial_reservoir, spatial_surface);
     }
 
-    return NeighborInfo(empty_reservoir(), world_position, world_normal, vec3(0.0));
+    return NeighborInfo(empty_reservoir(), surface);
 }
 
 fn get_neighbor_pixel_id(center_pixel_id: vec2<u32>, search_radius: f32, rng: ptr<function, u32>) -> vec2<u32> {
@@ -255,9 +250,7 @@ fn get_neighbor_pixel_id(center_pixel_id: vec2<u32>, search_radius: f32, rng: pt
 
 struct NeighborInfo {
     reservoir: Reservoir,
-    world_position: vec3<f32>,
-    world_normal: vec3<f32>,
-    diffuse_brdf: vec3<f32>,
+    surface: ResolvedGPixel,
 }
 
 struct Reservoir {
@@ -313,13 +306,9 @@ struct ReservoirMergeResult {
 
 fn merge_reservoirs(
     canonical_reservoir: Reservoir,
-    canonical_world_position: vec3<f32>,
-    canonical_world_normal: vec3<f32>,
-    canonical_diffuse_brdf: vec3<f32>,
+    canonical_surface: ResolvedGPixel,
     other_reservoir: Reservoir,
-    other_world_position: vec3<f32>,
-    other_world_normal: vec3<f32>,
-    other_diffuse_brdf: vec3<f32>,
+    other_surface: ResolvedGPixel,
     rng: ptr<function, u32>,
 ) -> ReservoirMergeResult {
     // Resolve each light sample once, then evaluate at both positions
@@ -333,12 +322,12 @@ fn merge_reservoirs(
     }
 
     // Contributions for resampling (evaluate resolved samples at canonical position)
-    let canonical_contribution_canonical_sample = resolved_reservoir_contribution(canonical_reservoir, canonical_resolved, canonical_world_position, canonical_world_normal, canonical_diffuse_brdf);
-    let canonical_contribution_other_sample = resolved_reservoir_contribution(other_reservoir, other_resolved, canonical_world_position, canonical_world_normal, canonical_diffuse_brdf);
+    let canonical_contribution_canonical_sample = resolved_reservoir_contribution(canonical_reservoir, canonical_resolved, canonical_surface);
+    let canonical_contribution_other_sample = resolved_reservoir_contribution(other_reservoir, other_resolved, canonical_surface);
 
     // Extra contributions for MIS (evaluate resolved samples at other position)
-    let other_contribution_canonical_sample = resolved_reservoir_contribution(canonical_reservoir, canonical_resolved, other_world_position, other_world_normal, other_diffuse_brdf);
-    let other_contribution_other_sample = resolved_reservoir_contribution(other_reservoir, other_resolved, other_world_position, other_world_normal, other_diffuse_brdf);
+    let other_contribution_canonical_sample = resolved_reservoir_contribution(canonical_reservoir, canonical_resolved, other_surface);
+    let other_contribution_other_sample = resolved_reservoir_contribution(other_reservoir, other_resolved, other_surface);
 
     // Resampling weight for canonical sample
     let canonical_sample_mis_weight = balance_heuristic(
@@ -382,9 +371,23 @@ struct ReservoirContribution {
     wi: vec3<f32>,
 }
 
-fn resolved_reservoir_contribution(reservoir: Reservoir, resolved: ResolvedLightSample, world_position: vec3<f32>, world_normal: vec3<f32>, diffuse_brdf: vec3<f32>) -> ReservoirContribution {
+fn resolved_reservoir_contribution(reservoir: Reservoir, resolved: ResolvedLightSample, surface: ResolvedGPixel) -> ReservoirContribution {
     if !reservoir_valid(reservoir) { return ReservoirContribution(vec3(0.0), 0.0, vec3(0.0)); }
-    let light_contribution = calculate_resolved_light_contribution(resolved, world_position, world_normal);
-    let target_function = luminance(light_contribution.radiance * diffuse_brdf * saturate(dot(light_contribution.wi, world_normal)));
+    let light_contribution = calculate_resolved_light_contribution(resolved, surface.world_position, surface.world_normal);
+    let target_function = light_target_function(light_contribution.radiance, light_contribution.wi, surface);
     return ReservoirContribution(light_contribution.radiance, target_function, light_contribution.wi);
+}
+
+// Ranks a light sample by the response `spatial_and_shade` gives it. A target
+// without the specular lobe picks the light behind a highlight only by chance,
+// and reuse then holds that choice for seconds: reflections swim.
+fn light_target_function(radiance: vec3<f32>, wi: vec3<f32>, surface: ResolvedGPixel) -> f32 {
+    let cosine = saturate(dot(wi, surface.world_normal));
+    if cosine == 0.0 { return 0.0; }
+    var brdf = surface.material.base_color / PI;
+    if surface.material.roughness > SPECULAR_GI_FOR_DI_ROUGHNESS_THRESHOLD {
+        let wo = normalize(view.world_position - surface.world_position);
+        brdf += evaluate_specular_brdf(wo, wi, surface.world_normal, surface.material);
+    }
+    return luminance(radiance * brdf * cosine);
 }
