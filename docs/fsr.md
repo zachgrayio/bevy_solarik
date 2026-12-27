@@ -84,7 +84,7 @@ integrated (it needs prediction/training buffers Solari does not produce).
   hit distance in alpha; requires the `nrd` feature for the signals).
 - `prepare_fsr_rr` divides out first-bounce albedo (the NRD factors, passed
   separately with `NON_ENCODED_ALBEDO`), writes world-space octahedral normals with
-  linear roughness (material 0), signed view-space z (empty pixels `-1e6`, outside
+  perceptual roughness (material 0), signed view-space z (empty pixels `-1e6`, outside
   `linearDepthBounds`, pass through) and Bevy UV motion plus the view-z delta
   (`motionVectorScale = (-1, -1, 1)`). Signals: `INDIRECT_DIFFUSE | INDIRECT_SPECULAR`.
 - View/projection matrices are copied as-is (glam column-major = FFX row-major
@@ -93,6 +93,14 @@ integrated (it needs prediction/training buffers Solari does not produce).
   wgpu prepare and resolve passes; wgpu rejects mixing raw and wgpu encoding on one
   encoder (the previous placeholder panicked here). `resolve_fsr_rr` remodulates
   and adds emission into the view target.
+- Normals are mirrored into the visible hemisphere (`view_facing_normal`), as in
+  shading. A mapped normal past the viewer's horizon otherwise reads as back-facing
+  and the pixel comes out black: twinkling dashes along grazing tile joints.
+- `disocclusion_threshold` scales the provider's default by pixel footprint. The
+  default suits a 1080p input; at 360p the jittered depth of one sloped surface
+  exceeds it, so static edges lost their history every frame.
+- A context is destroyed only after `wait_on_drop` has drained the device; the
+  provider frees resources that submitted command lists still use.
 - `SOLARIK_FSR_RR=0` skips denoising for A/B comparison.
 - Measured RX 9070 XT: brightness matches the Vulkan NRD reference in static
   regions (1296x759, Performance); RT + FG x2 presents 72.7/s at 36.4 rendered/s
