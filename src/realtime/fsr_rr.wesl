@@ -10,6 +10,7 @@
 import bevy_render::view::View;
 import bevy_pbr::prepass::bindings::PreviousViewUniforms;
 import bevy_solarik::realtime::gbuffer_utils::gpixel_resolve;
+import bevy_solarik::scene::brdf::view_facing_normal;
 
 @group(0) @binding(0) var raw_diffuse: texture_2d<f32>;
 @group(0) @binding(1) var raw_specular: texture_2d<f32>;
@@ -82,11 +83,14 @@ fn prepare_fsr_rr(@builtin(global_invocation_id) gid: vec3u) {
     let factors = albedo_factors(s.material.base_color, s.material.metallic, s.material.reflectance);
     let d = textureLoad(raw_diffuse, p, 0);
     let r = textureLoad(raw_specular, p, 0);
-    // Solari stores roughness squared; the denoiser wants linear roughness.
-    let linear_roughness = sqrt(max(s.material.roughness, 0.0));
+    // The denoiser's linear roughness is the perceptual roughness; `roughness` is alpha.
+    let linear_roughness = s.material.perceptual_roughness;
     textureStore(linear_depth_out, p, vec4f(view_z));
     textureStore(motion_out, p, vec4f(uv_motion, previous_view_z - view_z, 0.0));
-    textureStore(normals_out, p, vec4f(octahedron_uv(s.world_normal), linear_roughness, 0.0));
+    // The normal the lighting was shaded with. A mapped normal past the viewer's
+    // horizon reads as back-facing here and the pixel comes out black.
+    let normal = view_facing_normal(s.world_normal, normalize(view.world_position - s.world_position));
+    textureStore(normals_out, p, vec4f(octahedron_uv(normal), linear_roughness, 0.0));
     textureStore(diffuse_albedo_out, p, vec4f(factors.diffuse, 1.0));
     textureStore(specular_albedo_out, p, vec4f(factors.specular, 1.0));
     let diffuse_hit = select(d.a, FP16_MAX, d.a <= 0.0);

@@ -46,14 +46,14 @@ impl Fixture {
     }
     fn unchanged(&mut self) {
         let changes = self.observe();
-        assert!(!changes.global);
+        assert!(!changes.emitters && !changes.environment);
         assert!(changes.materials.is_empty());
         assert!(changes.meshes.is_empty());
     }
     fn local_change(&mut self) {
         let changes = self.observe();
         assert!(
-            !changes.global,
+            !changes.emitters && !changes.environment,
             "nonemissive material retains bounded invalidation"
         );
         assert_eq!(changes.materials, HashSet::from_iter([self.used]));
@@ -139,18 +139,18 @@ fn used_detail_water_and_disk_parameters_invalidate_only_their_material() {
 fn emitter_changes_and_unknown_materials_still_invalidate_globally() {
     let mut f = Fixture::new();
     f.materials.get_mut(f.used).unwrap().emissive.red = 1.0;
-    assert!(f.observe().global);
+    assert!(f.observe().emitters);
     f.gaussian.0.insert(f.used, water());
-    assert!(f.observe().global);
+    assert!(f.observe().emitters);
     f.materials.get_mut(f.used).unwrap().emissive.red = 0.0;
     assert!(
-        f.observe().global,
+        f.observe().emitters,
         "the previous emitter remains a global dependency"
     );
     f.unchanged();
     f.materials.remove(f.used);
     assert!(
-        f.observe().global,
+        f.observe().emitters,
         "an unknown used material must fail closed"
     );
 }

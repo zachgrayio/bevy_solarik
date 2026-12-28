@@ -399,6 +399,8 @@ pub struct EffectContext {
     handle: native::Handle,
     _chain: Box<Chain>,
     kind: EffectKind,
+    /// Waited on before the context is destroyed; see [`EffectContext::wait_on_drop`].
+    device: Option<wgpu::Device>,
 }
 
 // SAFETY: `Chain` stays pinned in a never-relocated heap allocation, `Handle`
@@ -452,7 +454,19 @@ impl EffectContext {
             handle: native::Handle(handle),
             _chain: chain,
             kind,
+            device: None,
         })
+    }
+
+    /// Wait for `device` to finish all submitted work before destroying this context, as
+    /// the upscaler's [`crate::Context`] does. `ffxDestroyContext` releases the effect's
+    /// GPU resources immediately, so a context that was dispatched into a command buffer
+    /// and then replaced (a render-resolution change) would otherwise be freed under the
+    /// GPU, which removes the device.
+    #[must_use]
+    pub fn wait_on_drop(mut self, device: &wgpu::Device) -> Self {
+        self.device = Some(device.clone());
+        self
     }
 
     /// The effect this context drives.
@@ -479,6 +493,46 @@ impl EffectContext {
     pub fn configure(&mut self, desc: &FfxApiHeader) -> Result<(), Error> {
         let mut handle = self.handle;
         crate::status_ok(self.library.configure(&mut handle.0, ptr::from_ref(desc)))
+    }
+
+    fn denoiser_key_value(
+        &mut self,
+        kind: u64,
+        key: effects::DenoiserKey,
+        value: &mut f32,
+    ) -> Result<effects::DenoiserKeyValue, Error> {
+        if self.kind != EffectKind::Denoiser {
+            return Err(Error::Unsupported("settings need a denoiser context"));
+        }
+        Ok(effects::DenoiserKeyValue {
+            header: FfxApiHeader {
+                kind,
+                next: ptr::null_mut(),
+            },
+            key: key as u64,
+            count: 1,
+            data: ptr::from_mut(value).cast(),
+        })
+    }
+
+    /// The provider's default for a denoiser setting. Defaults are tuned, not zero.
+    pub fn denoiser_default(&mut self, key: effects::DenoiserKey) -> Result<f32, Error> {
+        let mut value = 0.0;
+        let kind = effects::desc_types::DENOISER_QUERY_DEFAULT_KEYVALUE;
+        let mut desc = self.denoiser_key_value(kind, key, &mut value)?;
+        self.query(&mut desc.header)?;
+        Ok(value)
+    }
+
+    /// Override a denoiser setting for every later dispatch of this context.
+    pub fn set_denoiser_value(
+        &mut self,
+        key: effects::DenoiserKey,
+        mut value: f32,
+    ) -> Result<(), Error> {
+        let kind = effects::desc_types::DENOISER_CONFIGURE_KEYVALUE;
+        let desc = self.denoiser_key_value(kind, key, &mut value)?;
+        self.configure(&desc.header)
     }
 
     /// The provider module and raw context handle, for present-time callbacks
@@ -554,6 +608,9 @@ impl std::fmt::Debug for EffectContext {
 
 impl Drop for EffectContext {
     fn drop(&mut self) {
+        if let Some(device) = &self.device {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
         let mut handle = self.handle.0;
         let status = self.library.destroy_context(&mut handle);
         if status != 0 {
@@ -735,6 +792,36 @@ mod tests {
             drop(ctx);
             assert_eq!(destroys(), 1, "{kind:?} context must destroy once");
         }
+    }
+
+    #[test]
+    fn denoiser_settings_use_the_key_value_descriptors_and_need_a_denoiser() {
+        let library = stub_library(0);
+        let create = |kind| {
+            EffectContext::create(
+                &library,
+                kind,
+                BackendDevice::Dx12(fake_dx12()),
+                &EffectConfig::default(),
+            )
+            .expect("create must succeed against the stub provider")
+        };
+        let key = effects::DenoiserKey::DisocclusionThreshold;
+        let mut denoiser = create(EffectKind::Denoiser);
+        denoiser.denoiser_default(key).unwrap();
+        denoiser.set_denoiser_value(key, 0.03).unwrap();
+        for kind in [
+            effects::desc_types::DENOISER_QUERY_DEFAULT_KEYVALUE,
+            effects::desc_types::DENOISER_CONFIGURE_KEYVALUE,
+        ] {
+            assert!(
+                kinds().contains(&kind),
+                "{kind:#x} never reached the provider"
+            );
+        }
+        let mut other = create(EffectKind::FrameGeneration);
+        assert!(other.denoiser_default(key).is_err());
+        assert!(other.set_denoiser_value(key, 0.03).is_err());
     }
 
     #[test]

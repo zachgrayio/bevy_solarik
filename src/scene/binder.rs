@@ -12,6 +12,7 @@ use super::{
     SolarikRaySettings,
     blas::BlasManager,
     extract::StandardMaterialAssets,
+    history::{LightingHistoryPolicy, MAX_CONTINUOUS_SUN_STEP},
     light_sampling::{build_alias_table, local_flux, luminance},
 };
 use crate::gaussian::GaussianRayMaterials;
@@ -246,6 +247,31 @@ impl SceneHistoryInputs {
             rings: inputs.rings.clone(),
         }
     }
+
+    /// Whether history accumulated under `previous` remains usable under `policy`.
+    fn continues(&self, previous: &Self, policy: LightingHistoryPolicy) -> bool {
+        if policy == LightingHistoryPolicy::Strict {
+            return self == previous;
+        }
+        let sun_is_continuous = self.directional.len() == previous.directional.len()
+            && self.directional.iter().zip(&previous.directional).all(
+                |((entity, light), (old_entity, old))| {
+                    entity == old_entity
+                        && light.direction_to_light.dot(old.direction_to_light)
+                            >= cos(MAX_CONTINUOUS_SUN_STEP)
+                },
+            );
+        sun_is_continuous
+            && self.sky == previous.sky
+            && self.sky_intensity == previous.sky_intensity
+            && self.ray_max == previous.ray_max
+            && self.ray_min == previous.ray_min
+            && self.alpha_testing == previous.alpha_testing
+            && self.medium == previous.medium
+            && self.weather == previous.weather
+            && self.dfg == previous.dfg
+            && self.rings == previous.rings
+    }
 }
 
 fn update_instance_inputs(
@@ -450,7 +476,7 @@ pub(crate) fn prepare_raytracing_scene_bindings(
     fallback_texture: Res<FallbackImage>,
     dfg_lut: Res<DfgLut>,
     sky_light: Res<SolarikSkyLight>,
-    (alpha_testing, ray_settings, planet, atmosphere, rings, readiness, canopy): (
+    (alpha_testing, ray_settings, planet, atmosphere, rings, readiness, canopy, policy): (
         Res<SolarikAlphaTesting>,
         Res<SolarikRaySettings>,
         Option<Res<crate::atmosphere::PlanetaryAtmosphere>>,
@@ -458,6 +484,7 @@ pub(crate) fn prepare_raytracing_scene_bindings(
         Res<crate::rings::RingShadow>,
         Res<bevy_render::scene_readiness::SceneGeometryReadiness>,
         Res<crate::filtered_canopy::CanopyGpu>,
+        Res<LightingHistoryPolicy>,
     ),
     (render_device, diagnostics, mut scene_cache, frame, _capture_indices): (
         Res<RenderDevice>,
@@ -591,47 +618,18 @@ pub(crate) fn prepare_raytracing_scene_bindings(
     // Known material registries are diffed by used material in Dependencies.
     // Preparing or evicting an unused terrain tile must not erase canopy GI.
     let history_inputs = SceneHistoryInputs::new(&inputs);
-    let history_inputs_changed = scene_cache.history_inputs.as_ref() != Some(&history_inputs);
+    let policy = *policy;
+    let history_inputs_changed = scene_cache
+        .history_inputs
+        .as_ref()
+        .is_none_or(|previous| !history_inputs.continues(previous, policy));
     scene_cache.history_inputs = Some(history_inputs);
-    let global_history_change = changes.global
+    let global_history_change = changes.environment
+        || (changes.emitters && policy == LightingHistoryPolicy::Strict)
         || canopy.history_global_changed
         || history_inputs_changed
         || collimated.is_changed()
         || fallback_texture.is_changed();
-    {
-        // TEMP DIAGNOSTIC (not for commit): which source makes history global.
-        use core::sync::atomic::{AtomicU32, Ordering as O};
-        static C: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
-        for (i, hit) in [
-            true,
-            changes.global,
-            canopy.history_global_changed,
-            history_inputs_changed,
-            collimated.is_changed(),
-            fallback_texture.is_changed(),
-            !canopy.changed_bounds.is_empty(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if hit {
-                C[i].fetch_add(1, O::Relaxed);
-            }
-        }
-        if C[0].load(O::Relaxed) >= 240 {
-            let v: Vec<u32> = C.iter().map(|c| c.swap(0, O::Relaxed)).collect();
-            tracing::info!(
-                calls = v[0],
-                changes_global = v[1],
-                canopy_global = v[2],
-                history_inputs = v[3],
-                collimated = v[4],
-                fallback_texture = v[5],
-                canopy_bounds = v[6],
-                "SCENE_DIAG global history sources"
-            );
-        }
-    }
     bevy_render::diagnostic::profile_value(
         "scene.history_registry_changed",
         f64::from(detailed.is_changed() || gaussian.is_changed() || lommel.is_changed()),
@@ -669,6 +667,10 @@ pub(crate) fn prepare_raytracing_scene_bindings(
         )
     };
     let mut history_binding_changed = false;
+    if policy == LightingHistoryPolicy::Responsive && !global_history_change {
+        // Every instance and canopy edit is continuous change; see the policy.
+        scene_cache.history_stable_radius = f32::INFINITY;
+    }
     if scene_cache.history_stable_radius.is_finite() {
         raytracing_scene_bindings.history_stable_radius = scene_cache.history_stable_radius;
         raytracing_scene_bindings.history_regional = !scene_cache.regions.global;
@@ -1926,6 +1928,44 @@ mod tests {
             .local
             .push((Entity::from_bits(3), GpuLocalLight::default()));
         assert!(SceneHistoryInputs::new(&inputs) != lit);
+    }
+
+    #[test]
+    fn responsive_policy_absorbs_continuous_change_and_still_resets_on_cuts() {
+        use LightingHistoryPolicy::{Responsive, Strict};
+        let sun = |degrees: f32| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            Vec3::new(sin, cos, 0.0)
+        };
+        let mut inputs = history_inputs_fixture();
+        inputs.directional[0].1.direction_to_light = sun(0.0);
+        let before = SceneHistoryInputs::new(&inputs);
+        let continues = |inputs: &SceneInputs, policy| {
+            SceneHistoryInputs::new(inputs).continues(&before, policy)
+        };
+        assert!(continues(&inputs, Strict) && continues(&inputs, Responsive));
+
+        // A sun drifting a fraction of a degree per frame is not an environment cut.
+        inputs.directional[0].1.direction_to_light = sun(0.01);
+        assert!(!continues(&inputs, Strict));
+        assert!(continues(&inputs, Responsive));
+        inputs.directional[0].1.direction_to_light = sun(5.0);
+        assert!(!continues(&inputs, Responsive), "a jump is a new sky");
+        inputs.directional[0].1.direction_to_light = sun(0.0);
+
+        // Lights carried by actors move, appear and are culled every frame.
+        inputs.local[0].1.position.x += 1.0;
+        inputs
+            .local
+            .push((Entity::from_bits(3), GpuLocalLight::default()));
+        assert!(!continues(&inputs, Strict));
+        assert!(continues(&inputs, Responsive));
+
+        inputs.sky_intensity *= 2.0;
+        assert!(!continues(&inputs, Responsive));
+        inputs.sky_intensity = 1.0;
+        inputs.directional.clear();
+        assert!(!continues(&inputs, Responsive), "the sun was removed");
     }
 
     #[test]

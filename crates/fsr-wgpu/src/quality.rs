@@ -64,14 +64,16 @@ impl QualityMode {
         (render_width as f32 / display_width.max(1) as f32).log2() - 1.0
     }
 
-    /// Number of jitter phases for the given render/display width pair, used when
-    /// the provider's `ffxQuery` answer is unavailable. FSR uses 8 phases for a
-    /// 2x upscale and grows quadratically from there; `NativeAA` keeps 8.
+    /// Number of jitter phases for the given render/display width pair:
+    /// `8 * (display / render)^2`, FSR's documented sequence length. Every display
+    /// pixel must be covered by about eight distinct sample positions; a shorter
+    /// sequence leaves display pixels that are never sampled, which shows as a fixed
+    /// grid pattern and shimmering edges at the higher upscaling ratios.
     pub fn jitter_phase_count(self, display_width: u32) -> u32 {
+        const BASE_PHASE_COUNT: f32 = 8.0;
         let render_width = self.render_resolution([display_width, 1])[0].max(1);
         let ratio = display_width.max(1) as f32 / render_width as f32;
-        let exponent = ratio.log2().ceil().max(0.0) as u32;
-        (1u32 << (2 * exponent + 1).min(8)).max(8)
+        (BASE_PHASE_COUNT * ratio * ratio) as u32
     }
 }
 

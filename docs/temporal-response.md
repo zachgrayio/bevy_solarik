@@ -21,6 +21,16 @@ The adaptive luminance-delta blend may respond faster. Less history trades raw
 stability for response. Recursive bounces and the denoiser add their own history;
 this does not mean the whole image converges after 16 frames.
 
+## Continuous changes and history resets
+
+`LightingHistoryPolicy` decides what a changing light does to temporal history.
+`Strict` (default) resets everything when the sun or any emitter changes, so a fixed
+capture never mixes two lighting states. An application whose sun moves or whose
+emissive sprites animate changes one of them every frame: it then runs with one frame
+of history, and the denoisers boil. `Responsive` keeps history through emitter changes
+and sun steps up to `MAX_CONTINUOUS_SUN_STEP`; the blends above follow the change.
+Environment swaps, larger sun steps, camera cuts and other global changes still reset.
+
 ## Regression tests
 
 ```text

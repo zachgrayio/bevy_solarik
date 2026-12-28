@@ -13,6 +13,12 @@ pub(crate) fn load_cloud_field(app: &mut bevy_app::App) {
 }
 
 pub mod atmosphere;
+#[cfg(any(
+    feature = "fsr",
+    feature = "dlss_frame_generation",
+    feature = "fsr_frame_generation"
+))]
+mod camera_planes;
 pub mod capabilities;
 pub mod coarse_appearance;
 pub mod coarse_cache;
@@ -56,8 +62,8 @@ pub mod prelude {
     pub use crate::realtime::{FsrQualityMode, FsrUpscaler, FsrUpscalerSupported};
     pub use crate::realtime::{SolariQuality, SolarikLighting};
     pub use crate::scene::{
-        RaytracingAssembly3d, RaytracingAssemblyPart, RaytracingMesh3d, SolarikAlphaTesting,
-        SolarikRaySettings, SolarikSkyLight,
+        LightingHistoryPolicy, RaytracingAssembly3d, RaytracingAssemblyPart, RaytracingMesh3d,
+        SolarikAlphaTesting, SolarikRaySettings, SolarikSkyLight,
     };
 }
 

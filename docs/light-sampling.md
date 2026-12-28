@@ -11,6 +11,15 @@ Sky misses retain weight 1 because the sky is not in the light list.
 The algorithm follows [PBRT's power sampler](https://www.pbr-book.org/4ed/Light_Sources/Light_Sampling)
 and [alias construction](https://pbr-book.org/4ed/Sampling_Algorithms/The_Alias_Method).
 
+## Direct reservoir target
+
+ReSTIR DI ranks samples by the radiance the receiver will shade: diffuse plus the
+specular lobe it evaluates (`light_target_function`). With a diffuse-only target the
+light behind a highlight was selected only by chance and reuse held the choice, so
+reflections swam and brightness depended on the confidence cap. RX 9070 XT, Vulkan,
+torch-lit glossy floor: the 95th-percentile temporal deviation fell 5.3 to 3.7 (of 255)
+at 640x360 and 6.3 to 4.4 at 1280x720, with no measurable frame-time cost.
+
 ## Mean brightness
 
 Patch rectangles are `(x, y, width, height)`. Linear RGB is decoded from

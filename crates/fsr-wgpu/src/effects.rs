@@ -413,6 +413,40 @@ pub struct DispatchDescDenoiser {
     pub flags: u32,
 }
 
+/// `FfxApiConfigureDenoiserKey`, the float settings of the denoiser. The header documents
+/// no units or ranges, so read the provider default before overriding one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum DenoiserKey {
+    /// Strength of the cross-bilateral normal term.
+    CrossBilateralNormalStrength = 1,
+    /// Bias of the temporal accumulation: more stable, less responsive.
+    StabilityBias = 2,
+    /// Maximum radiance value.
+    MaxRadiance = 3,
+    /// Standard-deviation `K` used for radiance clipping.
+    RadianceClipStdK = 4,
+    /// Gaussian kernel relaxation factor.
+    GaussianKernelRelaxation = 5,
+    /// Relative depth difference above which reprojected history is rejected.
+    DisocclusionThreshold = 6,
+}
+
+/// `ffxConfigureDescDenoiserKeyValue` (`0x00050021`) and
+/// `ffxQueryDescDenoiserGetDefaultKeyValue` (`0x00050081`): the same layout, with `data`
+/// read by the first and written by the second. A committed value persists on the context.
+#[repr(C)]
+pub struct DenoiserKeyValue {
+    /// `desc_types::{DENOISER_CONFIGURE_KEYVALUE, DENOISER_QUERY_DEFAULT_KEYVALUE}`.
+    pub header: FfxApiHeader,
+    /// A [`DenoiserKey`].
+    pub key: u64,
+    /// Number of elements at `data`.
+    pub count: u64,
+    /// `float*` for every [`DenoiserKey`].
+    pub data: *mut c_void,
+}
+
 /// `ffxCreateContextDescRadianceCache`.
 #[repr(C)]
 pub struct CreateContextDescRadianceCache {
@@ -988,6 +1022,7 @@ const _: () = assert!(size_of::<CreateContextDescUpscaleVersion>() == 24);
 const _: () = assert!(size_of::<CreateBackendDx12Desc>() == 24);
 const _: () = assert!(size_of::<CreateContextDescDenoiser>() == 40);
 const _: () = assert!(size_of::<DispatchDescDenoiser>() == 448);
+const _: () = assert!(size_of::<DenoiserKeyValue>() == 40);
 const _: () = assert!(size_of::<CreateContextDescRadianceCache>() == 32);
 const _: () = assert!(size_of::<RadianceCacheOverrides>() == 8);
 const _: () = assert!(size_of::<DispatchDescRadianceCache>() == 280);

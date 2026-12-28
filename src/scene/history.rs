@@ -1,10 +1,47 @@
 //! Conservative empty region for geometry edits, in render-origin coordinates.
+use bevy_ecs::resource::Resource;
 use bevy_math::{Affine3A, Vec3};
 use bevy_mesh::{Mesh, VertexAttributeValues};
+use bevy_render::extract_resource::ExtractResource;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[path = "history_regions.rs"]
 mod regions;
 pub(super) use regions::Regions;
+
+/// How scene edits affect accumulated ray-traced lighting history.
+///
+/// Every temporal consumer has a bounded response of its own: visibility of reused direct
+/// and indirect samples is traced again each frame, indirect samples expire after 16
+/// transfers, world-cache cells blend towards their new value over about 16 updates, and
+/// the denoisers clamp their history. The policy decides whether that is enough, or
+/// whether an edit must also discard history outright.
+///
+/// Neither policy survives an explicit [`SolarikLighting::reset`] or a replaced sky,
+/// medium or ray range. An application using [`Self::Responsive`] requests that reset
+/// itself when it replaces the scene (a level load or a camera cut).
+///
+/// [`SolarikLighting::reset`]: crate::realtime::SolarikLighting::reset
+#[derive(Resource, ExtractResource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[extract_app(bevy_render::RenderApp)]
+pub enum LightingHistoryPolicy {
+    /// Discard all history an edit could have influenced. Exact for scenes that change
+    /// rarely, but continuous motion (an animated character, a drifting sun, a light that
+    /// is culled or moves) discards history every frame and lighting never converges.
+    #[default]
+    Strict,
+    /// Absorb continuous change through the temporal response above: instances and
+    /// emissive surfaces that move, animate, appear or disappear, local lights likewise,
+    /// and a sun that turns by less than [`MAX_CONTINUOUS_SUN_STEP`] per frame.
+    ///
+    /// An occasional reset is worse than none here: discarding converged lighting a few
+    /// times a second, on every step of a sprite animation, reads as a pulse.
+    Responsive,
+}
+
+/// Largest per-frame turn of a directional light, in radians (1 degree), that
+/// [`LightingHistoryPolicy::Responsive`] treats as continuous drift. Larger steps are
+/// environment cuts.
+pub const MAX_CONTINUOUS_SUN_STEP: f32 = core::f32::consts::PI / 180.0;
 
 /// CPU record of what this view actually rendered, not just what was extracted.
 #[derive(Default)]

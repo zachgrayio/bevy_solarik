@@ -24,7 +24,7 @@ use bevy_render::{
 use core::sync::atomic::{AtomicBool, Ordering};
 use solarik_fsr_wgpu::{
     effect::{BackendDevice, EffectConfig, EffectContext, EffectKind, FfxApiHeader},
-    effects::{self, desc_types as d},
+    effects::{self, DenoiserKey, desc_types as d},
     states,
 };
 use std::sync::Mutex;
@@ -45,6 +45,26 @@ const LINEAR_DEPTH_BOUNDS: effects::FloatBounds = effects::FloatBounds {
 /// Diagnostic opt-out: `SOLARIK_FSR_RR=0` leaves Solari's undenoised lighting in
 /// the view target, for A/B comparison with the denoised result.
 const DISABLE_ENV: &str = "SOLARIK_FSR_RR";
+
+/// Largest disocclusion threshold used. Beyond it, contact edges start to share history.
+const MAX_DISOCCLUSION_THRESHOLD: f32 = 0.05;
+
+/// The relative depth difference above which the denoiser rejects reprojected history.
+///
+/// The provider default suits a pixel of about 1/1080 of a 45 degree view. Under
+/// upscaling the camera is jittered by up to a pixel and every pixel is larger, so on a
+/// surface seen at a grazing angle the jitter alone changes depth by more than that.
+/// History is then rejected every frame and the one-sample estimate reaches the upscaler
+/// as crawling dark and bright specks along edges. Scaling with the pixel's angular size
+/// keeps the grazing angle at which history survives independent of the resolution.
+fn disocclusion_threshold(default: f32, clip_from_view: Mat4, render_height: u32) -> f32 {
+    const REFERENCE_PIXEL: f32 = 2.0 * 0.414_213_57 / 1080.0; // 2 tan(45° / 2) / 1080
+    if clip_from_view.w_axis.w != 0.0 {
+        return default; // Orthographic: depth steps do not grow with distance.
+    }
+    let pixel = 2.0 / (clip_from_view.y_axis.y * render_height.max(1) as f32);
+    (default * (pixel / REFERENCE_PIXEL).max(1.0)).min(MAX_DISOCCLUSION_THRESHOLD.max(default))
+}
 
 fn disabled_by_env() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -128,6 +148,10 @@ struct RrState {
     targets: RrTargets,
     context: EffectContext,
     previous_camera: Option<Vec3>,
+    /// Provider default, absent when this provider version does not report it.
+    default_disocclusion: Option<f32>,
+    /// Threshold currently committed to `context`.
+    disocclusion: Option<f32>,
 }
 
 impl FsrSolariEffects {
@@ -287,10 +311,16 @@ pub(super) fn denoise(
         match EffectContext::create(&library, EffectKind::Denoiser, backend, &cfg) {
             Ok(context) => {
                 tracing::info!(size = ?inputs.size, "FSR Ray Regeneration context created");
+                let mut context = context.wait_on_drop(device.wgpu_device());
+                let default_disocclusion = context
+                    .denoiser_default(DenoiserKey::DisocclusionThreshold)
+                    .ok();
                 *guard = Some(RrState {
                     targets: RrTargets::new(device, inputs.size),
                     context,
                     previous_camera: None,
+                    default_disocclusion,
+                    disocclusion: None,
                 });
             }
             Err(error) => {
@@ -302,6 +332,20 @@ pub(super) fn denoise(
     let Some(state) = guard.as_mut() else {
         return false;
     };
+    if let Some(default) = state.default_disocclusion {
+        let threshold =
+            disocclusion_threshold(default, inputs.camera.clip_from_view, inputs.size.y);
+        if state.disocclusion != Some(threshold) {
+            match state
+                .context
+                .set_denoiser_value(DenoiserKey::DisocclusionThreshold, threshold)
+            {
+                Ok(()) => tracing::debug!(threshold, "FSR Ray Regeneration disocclusion"),
+                Err(error) => effects_state.warn_once(&error, "setting rejected"),
+            }
+            state.disocclusion = Some(threshold);
+        }
+    }
 
     let t = &state.targets;
     let group = device.create_bind_group(
@@ -391,30 +435,6 @@ pub(super) fn denoise(
 
     let camera_position = inputs.camera.world_from_view.translation();
     let restart = inputs.reset || !effects_state.active.load(Ordering::Relaxed);
-    {
-        // TEMP DIAGNOSTIC (not for commit): reset and frame-index continuity.
-        use core::sync::atomic::AtomicU32;
-        static DISPATCHES: AtomicU32 = AtomicU32::new(0);
-        static RESETS: AtomicU32 = AtomicU32::new(0);
-        static GAPS: AtomicU32 = AtomicU32::new(0);
-        static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
-        let last = LAST.swap(inputs.frame_index, Ordering::Relaxed);
-        if last != u32::MAX && inputs.frame_index != last.wrapping_add(1) {
-            GAPS.fetch_add(1, Ordering::Relaxed);
-        }
-        if restart {
-            RESETS.fetch_add(1, Ordering::Relaxed);
-        }
-        let n = DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
-        if n % 240 == 0 {
-            tracing::info!(
-                dispatches = n,
-                resets = RESETS.swap(0, Ordering::Relaxed),
-                frame_index_gaps = GAPS.swap(0, Ordering::Relaxed),
-                "RR_DIAG last 240 dispatches"
-            );
-        }
-    }
     let camera_position_delta = match state.previous_camera {
         Some(previous) if !restart => previous - camera_position,
         _ => Vec3::ZERO,
@@ -500,4 +520,32 @@ pub(super) fn denoise(
         tracing::info!(size = ?inputs.size, "FSR Ray Regeneration denoising active");
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_math::proj::{orthographic, perspective_infinite_reverse};
+
+    #[test]
+    fn disocclusion_threshold_follows_the_pixel_size() {
+        let view = |fov: f32| perspective_infinite_reverse(fov, 16.0 / 9.0, 0.1);
+        let at = |height| disocclusion_threshold(0.01, view(45_f32.to_radians()), height);
+        // Native 1080p and above keep the provider default.
+        assert!((at(1080) - 0.01).abs() < 1e-5);
+        assert_eq!(at(2160), 0.01);
+        // Performance (1/2) and Ultra Performance (1/3) of 1080p.
+        assert!((at(540) - 0.02).abs() < 1e-4);
+        assert!((at(360) - 0.03).abs() < 1e-4);
+        // Bounded for tiny views, wider for a wider field of view.
+        assert_eq!(at(90), MAX_DISOCCLUSION_THRESHOLD);
+        assert!(disocclusion_threshold(0.01, view(90_f32.to_radians()), 1080) > 0.02);
+        // Never below what the provider asked for.
+        assert_eq!(
+            disocclusion_threshold(0.2, view(45_f32.to_radians()), 360),
+            0.2
+        );
+        let ortho = orthographic(-8.0, 8.0, -4.5, 4.5, 500.0, 0.5);
+        assert_eq!(disocclusion_threshold(0.01, ortho, 360), 0.01);
+    }
 }
